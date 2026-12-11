@@ -1,0 +1,229 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  ADMIN
+  EMPLOYEE
+}
+
+enum BookingStatus {
+  TENTATIVE
+  CONFIRMED
+  CHECKED_IN
+  CHECKED_OUT
+  CANCELLED
+  NO_SHOW
+}
+
+enum ReminderStatus {
+  PENDING
+  DISABLED
+  SENT
+  FAILED
+}
+
+model User {
+  id           String    @id @default(cuid())
+  username     String    @unique
+  passwordHash String
+  role         Role
+  isActive     Boolean   @default(true)
+  mustChangePassword Boolean @default(false)
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+  sessions     Session[]
+  bookings     Booking[] @relation("BookingCreator")
+  auditLogs    AuditLog[]
+  ledgerEntries LedgerEntry[]
+}
+
+// Failed sign-ins only, for rate limiting. Rows older than a day are pruned
+// opportunistically by the login action.
+model LoginAttempt {
+  id        String   @id @default(cuid())
+  username  String
+  ip        String
+  createdAt DateTime @default(now())
+
+  @@index([username, ip, createdAt])
+  @@index([ip, createdAt])
+  @@index([createdAt])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  tokenHash String   @unique
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId, expiresAt])
+}
+
+model Location {
+  id        String     @id
+  name      String
+  address   String
+  phones    String
+  checkInTime String?
+  description String?
+  policyNote String?
+  upiId     String?
+  paymentNote String?
+  sortOrder Int        @default(0)
+  roomTypes RoomType[]
+  bookings  Booking[]
+  ledgerEntries LedgerEntry[]
+}
+
+model RoomType {
+  id         String    @id
+  locationId String
+  location   Location  @relation(fields: [locationId], references: [id], onDelete: Restrict)
+  name       String
+  totalRooms Int
+  nightlyRate Decimal? @db.Decimal(12, 2)
+  description String?
+  sortOrder  Int       @default(0)
+  bookings   Booking[]
+
+  @@unique([locationId, name])
+}
+
+model Booking {
+  id          String        @id @default(cuid())
+  reference   String        @unique
+  guestName   String
+  guestPhone  String
+  locationId  String
+  location    Location      @relation(fields: [locationId], references: [id], onDelete: Restrict)
+  roomTypeId  String
+  roomType    RoomType      @relation(fields: [roomTypeId], references: [id], onDelete: Restrict)
+  rooms       Int
+  guests      Int
+  checkIn     DateTime      @db.Date
+  checkOut    DateTime      @db.Date
+  status      BookingStatus @default(CONFIRMED)
+  totalAmount Decimal?      @db.Decimal(12, 2)
+  // Legacy, unused: money actually paid lives only in linked LedgerEntry rows.
+  amountPaid  Decimal?      @db.Decimal(12, 2)
+  source      String?
+  otaReference String?
+  notes       String?
+  checkedInAt DateTime?
+  checkedOutAt DateTime?
+  // Client-generated key from the create form; a resubmitted form returns
+  // the booking that was already created instead of making a second one.
+  idempotencyKey String? @unique
+  // Room block for repairs: holds inventory, is never messaged or billed.
+  isMaintenance Boolean @default(false)
+  createdById String?
+  createdBy   User?         @relation("BookingCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  reminders   Reminder[]
+  ledgerEntries LedgerEntry[]
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  @@index([locationId, checkIn, checkOut])
+  @@index([roomTypeId, checkIn, checkOut])
+  @@index([status, checkIn])
+}
+
+model Reminder {
+  id            String         @id @default(cuid())
+  bookingId     String
+  booking       Booking        @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  kind          String         @default("CHECK_IN_24H")
+  scheduledFor  DateTime
+  status        ReminderStatus @default(PENDING)
+  channel       String         @default("WHATSAPP")
+  recipient     String
+  message       String
+  providerId    String?
+  error         String?
+  sentAt        DateTime?
+  // One row per intended message, e.g. "<bookingId>:CHECK_IN_24H:2027-01-10".
+  // A booking can therefore get a fresh reminder if its dates move, while
+  // cron re-runs can never duplicate the same message.
+  dedupeKey     String         @unique
+  attempts      Int            @default(0)
+  nextAttemptAt DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  @@index([bookingId, kind])
+  @@index([status, scheduledFor])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  actorId   String?
+  actor     User?    @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  action    String
+  entity    String
+  entityId  String
+  details   Json?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId, createdAt])
+  @@index([createdAt])
+}
+
+enum LedgerEntryType {
+  INCOME
+  EXPENSE
+}
+
+enum PaymentMethod {
+  CASH
+  UPI
+  BANK
+  CARD
+  OTHER
+}
+
+// One accounting book per resort: every entry belongs to exactly one
+// location. This is the single record of money paid: a booking advance or
+// later payment is a linked entry here, and "paid" is always computed from
+// these rows. Booking.amountPaid is legacy and never read.
+model LedgerEntry {
+  id           String          @id @default(cuid())
+  date         DateTime        @db.Date
+  type         LedgerEntryType
+  locationId   String
+  location     Location       @relation(fields: [locationId], references: [id], onDelete: Restrict)
+  category     String
+  description  String
+  amountPaise  BigInt
+  method       PaymentMethod   @default(CASH)
+  counterparty String?
+  reference    String?
+  notes        String?
+  bookingId    String?
+  // Restrict, not SetNull: a booking with money against it cannot be deleted
+  // out from under its ledger book.
+  booking      Booking?        @relation(fields: [bookingId], references: [id], onDelete: Restrict)
+  // Snapshot of the booking reference at entry time, so the book stays
+  // readable even if the link is later removed by staff.
+  bookingReference String?
+  idempotencyKey String?       @unique
+  createdById  String?
+  createdBy    User?           @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  createdAt    DateTime        @default(now())
+  updatedAt    DateTime        @updatedAt
+
+  @@index([date, createdAt])
+  @@index([locationId, date])
+  @@index([type, category])
+  @@index([bookingId])
+}

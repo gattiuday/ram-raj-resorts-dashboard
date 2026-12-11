@@ -1,0 +1,42 @@
+{
+  "dependencies": {
+    "@prisma/client": "6.19.3",
+    "bcryptjs": "^3.0.2",
+    "next": "15.5.29",
+    "react": "19.1.10",
+    "react-dom": "19.1.10"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "eslint": "^9.0.0",
+    "eslint-config-next": "15.5.29",
+    "prisma": "6.19.3",
+    "tsx": "^4.20.0",
+    "typescript": "5.9.3",
+    "vitest": "3.2.7",
+    "@eslint/eslintrc": "^3.3.1"
+  },
+  "engines": {
+    "node": ">=20.9"
+  },
+  "name": "ram-raj-resorts-dashboard",
+  "private": true,
+  "scripts": {
+    "build": "prisma generate && next build",
+    "db:deploy": "prisma migrate deploy",
+    "db:generate": "prisma generate",
+    "db:migrate": "prisma migrate dev",
+    "db:seed": "tsx prisma/seed.ts",
+    "dev": "next dev",
+    "lint": "eslint .",
+    "owner:create": "tsx scripts/create-first-owner.ts",
+    "postinstall": "prisma generate",
+    "reminders:run": "tsx scripts/run-reminders.ts",
+    "start": "next start",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "version": "1.0.0"
+}
