@@ -105,6 +105,9 @@ async function returnPath(fallback: string): Promise<string> {
 async function lock(tx: Prisma.TransactionClient, key: string) {
   await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${key}))`;
 }
+function runTx<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  return prisma.$transaction(fn, { maxWait: 10_000, timeout: 20_000 });
+}
 function validatePassword(password: string, minimum = 10) {
   // bcrypt only uses the first 72 bytes, so longer passwords are rejected
   // rather than silently truncated.
@@ -190,10 +193,11 @@ export async function changeOwnPasswordAction(form: FormData) {
       throw new UserError("Your current password is incorrect.");
     validatePassword(newPassword);
     if (newPassword === currentPassword) throw new UserError("Choose a different password from your current one.");
-    await prisma.$transaction(async (tx) => {
+    const passwordHash = await hashPassword(newPassword);
+    await runTx(async (tx) => {
       await tx.user.update({
         where: { id: user.id },
-        data: { passwordHash: await hashPassword(newPassword), mustChangePassword: false },
+        data: { passwordHash, mustChangePassword: false },
       });
       await tx.session.deleteMany({ where: { userId: user.id } });
       await tx.auditLog.create({ data: { actorId: user.id, action: "PASSWORD_CHANGED", entity: "User", entityId: user.id } });
@@ -310,7 +314,7 @@ export async function createBookingAction(_prev: FormState, form: FormData): Pro
       if (input.totalPaise !== null && advancePaise !== null && advancePaise > input.totalPaise)
         throw new UserError("Advance paid cannot be more than the total amount.");
       const advanceMethod = methodField(form, "paymentMethod");
-      const created = await prisma.$transaction(async (tx) => {
+      const created = await runTx(async (tx) => {
         const roomType = await assertAvailable(tx, input);
         const booking = await tx.booking.create({
           data: {
@@ -371,7 +375,7 @@ export async function updateBookingAction(id: string, _prev: FormState, form: Fo
   try {
     const input: BookingInput = parseBooking(form, full);
     const expectedUpdatedAt = text(form, "updatedAt", 60);
-    send = await prisma.$transaction(async (tx) => {
+    send = await runTx(async (tx) => {
       await lock(tx, `booking:${id}`);
       const existing = await tx.booking.findUnique({ where: { id } });
       if (!existing) throw new UserError("Booking not found.");
@@ -460,7 +464,7 @@ export async function confirmBookingAction(id: string) {
   const user = await requireFullAccess();
   let send: Array<string | null> = [];
   try {
-    send = await prisma.$transaction(async (tx) => {
+    send = await runTx(async (tx) => {
       await lock(tx, `booking:${id}`);
       const booking = await tx.booking.findUnique({ where: { id } });
       if (!booking) throw new UserError("Booking not found.");
@@ -489,7 +493,7 @@ export async function cancelBookingAction(id: string, form: FormData) {
   let send: Array<string | null> = [];
   try {
     requireConfirm(form);
-    send = await prisma.$transaction(async (tx) => {
+    send = await runTx(async (tx) => {
       await lock(tx, `booking:${id}`);
       const booking = await tx.booking.findUnique({ where: { id } });
       if (!booking) throw new UserError("Booking not found.");
@@ -514,7 +518,7 @@ export async function cancelBookingAction(id: string, form: FormData) {
 export async function checkInBookingAction(id: string) {
   const user = await requireUser(); // front desk, employees included
   try {
-    await prisma.$transaction(async (tx) => {
+    await runTx(async (tx) => {
       await lock(tx, `booking:${id}`);
       const booking = await tx.booking.findUnique({ where: { id } });
       if (!booking) throw new UserError("Booking not found.");
@@ -535,7 +539,7 @@ export async function checkInBookingAction(id: string) {
 export async function checkOutBookingAction(id: string) {
   const user = await requireUser();
   try {
-    await prisma.$transaction(async (tx) => {
+    await runTx(async (tx) => {
       await lock(tx, `booking:${id}`);
       const booking = await tx.booking.findUnique({ where: { id } });
       if (!booking) throw new UserError("Booking not found.");
@@ -554,7 +558,7 @@ export async function checkOutBookingAction(id: string) {
 export async function noShowBookingAction(id: string) {
   const user = await requireFullAccess();
   try {
-    await prisma.$transaction(async (tx) => {
+    await runTx(async (tx) => {
       await lock(tx, `booking:${id}`);
       const booking = await tx.booking.findUnique({ where: { id } });
       if (!booking) throw new UserError("Booking not found.");
@@ -576,7 +580,7 @@ export async function deleteBookingAction(id: string, form: FormData) {
   const user = await requireFullAccess();
   try {
     requireConfirm(form);
-    await prisma.$transaction(async (tx) => {
+    await runTx(async (tx) => {
       await lock(tx, `booking:${id}`);
       const booking = await tx.booking.findUnique({ where: { id } });
       if (!booking) throw new UserError("Booking not found.");
@@ -606,7 +610,7 @@ export async function recordPaymentAction(id: string, _prev: FormState, form: Fo
       const date = text(form, "date", 10) || todayInIndia();
       if (!isDateOnly(date)) throw new UserError("Choose a valid date.");
       const refund = text(form, "type", 20) === "EXPENSE";
-      await prisma.$transaction(async (tx) => {
+      await runTx(async (tx) => {
         await lock(tx, `booking:${id}`);
         const booking = await tx.booking.findUnique({ where: { id } });
         if (!booking) throw new UserError("Booking not found.");
@@ -657,7 +661,7 @@ export async function createMaintenanceBlockAction(_prev: FormState, form: FormD
       if (!roomTypeId) throw new UserError("Choose a location and room type.");
       validateStay(checkIn, checkOut, 365);
       const rooms = integer(form, "rooms", 1, 50, "rooms");
-      bookingId = await prisma.$transaction(async (tx) => {
+      bookingId = await runTx(async (tx) => {
         const roomType = await assertAvailable(tx, { roomTypeId, checkIn, checkOut, rooms, status: "CONFIRMED" });
         const block = await tx.booking.create({
           data: {
@@ -715,10 +719,11 @@ export async function createUserAction(form: FormData) {
     validatePassword(password);
     if (!ROLES.includes(role)) throw new UserError("Choose a valid role.");
     if (await prisma.user.findUnique({ where: { username } })) throw new UserError("That username already exists.");
-    await prisma.$transaction(async (tx) => {
+    const passwordHash = await hashPassword(password);
+    await runTx(async (tx) => {
       const user = await tx.user.create({
         // An admin chose this password, so its owner must replace it at sign-in.
-        data: { username, role, passwordHash: await hashPassword(password), mustChangePassword: true },
+        data: { username, role, passwordHash, mustChangePassword: true },
       });
       await tx.auditLog.create({ data: { actorId: actor.id, action: "USER_CREATED", entity: "User", entityId: user.id, details: { username, role } } });
     });
@@ -739,7 +744,8 @@ export async function updateUserAction(id: string, form: FormData) {
     if (password) validatePassword(password);
     if (id === actor.id && !isActive) throw new UserError("You cannot deactivate your own account.");
     if (id === actor.id && !hasFullAccess(role)) throw new UserError("You cannot remove your own full access.");
-    await prisma.$transaction(async (tx) => {
+    const passwordHash = password ? await hashPassword(password) : null;
+    await runTx(async (tx) => {
       // Serialise user administration so two admins cannot each remove
       // "the other" last Owner at the same moment.
       await lock(tx, "users:last-owner");
@@ -753,7 +759,7 @@ export async function updateUserAction(id: string, form: FormData) {
         where: { id },
         data: {
           role, isActive,
-          ...(password ? { passwordHash: await hashPassword(password), mustChangePassword: true } : {}),
+          ...(passwordHash ? { passwordHash, mustChangePassword: true } : {}),
         },
       });
       if (!isActive || password) await tx.session.deleteMany({ where: { userId: id } });
@@ -774,7 +780,7 @@ export async function updateSettingsAction(form: FormData) {
   const actor = await requireFullAccess();
   try {
     const roomTypeIds = (await prisma.roomType.findMany({ select: { id: true } })).map((r) => r.id).sort();
-    await prisma.$transaction(async (tx) => {
+    await runTx(async (tx) => {
       // Same locks, same order, as booking writes — then everything is
       // re-read, so a reduction can never race a booking being taken.
       for (const roomTypeId of roomTypeIds) await lock(tx, `roomtype:${roomTypeId}`);
@@ -898,7 +904,7 @@ export async function createLedgerAction(_prev: FormState, form: FormData): Prom
     } else {
       const input = parseLedger(form);
       locationId = input.locationId;
-      await prisma.$transaction(async (tx) => {
+      await runTx(async (tx) => {
         const bookingReference = await checkLedgerLinks(tx, input);
         const created = await tx.ledgerEntry.create({
           data: { ...input, bookingReference, idempotencyKey: key, createdById: user.id },
@@ -924,7 +930,7 @@ export async function updateLedgerAction(id: string, _prev: FormState, form: For
     const input = parseLedger(form);
     locationId = input.locationId;
     const expectedUpdatedAt = text(form, "updatedAt", 60);
-    await prisma.$transaction(async (tx) => {
+    await runTx(async (tx) => {
       await lock(tx, `ledger:${id}`);
       const existing = await tx.ledgerEntry.findUnique({ where: { id } });
       if (!existing) throw new UserError("Ledger entry not found.");
@@ -963,7 +969,7 @@ export async function deleteLedgerAction(id: string, form: FormData) {
   let locationId = "";
   try {
     requireConfirm(form);
-    locationId = await prisma.$transaction(async (tx) => {
+    locationId = await runTx(async (tx) => {
       await lock(tx, `ledger:${id}`);
       const entry = await tx.ledgerEntry.findUnique({ where: { id } });
       if (!entry) throw new UserError("Ledger entry not found.");

@@ -17,7 +17,7 @@ async function main() {
     if (await tx.user.count()) throw new Error("Users already exist. Create further accounts inside Team access.");
     const user = await tx.user.create({ data: { username, role: "OWNER", passwordHash } });
     await tx.auditLog.create({ data: { actorId: user.id, action: "FIRST_OWNER_CREATED", entity: "User", entityId: user.id } });
-  });
+  }, { maxWait: 10_000, timeout: 20_000 });
   console.log(`Created Owner account: ${username}. Remove FIRST_OWNER_PASSWORD from the environment now.`);
 }
 
