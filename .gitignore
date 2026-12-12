@@ -8,3 +8,8 @@ coverage/
 .DS_Store
 *.tsbuildinfo
 next-env.d.ts
+.firebase/
+firebase-debug.log
+firebase-debug.*.log
+.vercel
+.env*
